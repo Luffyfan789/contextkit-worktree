@@ -1,0 +1,4 @@
+include LICENSE
+include examples/demo.py
+include requirements-build.txt
+recursive-include tests *.py
