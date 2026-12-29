@@ -1,0 +1,97 @@
+name: Test and package
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests / ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, python: '3.9.25'}
+          - {os: ubuntu-24.04, python: '3.13.18'}
+          - {os: macos-15, python: '3.14.11'}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run the CLI and safety tests
+        run: |
+          git --version
+          PYTHONPATH=src python -m unittest discover -s tests -v
+
+  package:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.16'
+      - name: Build a wheel from the source distribution
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r requirements-build.txt
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          python -m build --no-isolation
+      - name: Verify the installed command in a fresh environment
+        run: |
+          python -m venv "$RUNNER_TEMP/verify"
+          source "$RUNNER_TEMP/verify/bin/activate"
+          python -m pip install --no-index --no-deps dist/*.whl
+          python -m pip check
+          contextkit --version
+          python -m unittest discover -s tests -v
+          python examples/demo.py
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$(python -c 'from contextkit import __version__; print(__version__)')"
+          fi
+          cd dist
+          sha256sum *.whl *.tar.gz > SHA256SUMS
+      - name: Keep verified distributions
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: contextkit-worktree
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'Luffyfan789/contextkit-worktree'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: contextkit-worktree
+          path: dist
+      - name: Verify release checksums
+        working-directory: dist
+        run: sha256sum --check SHA256SUMS
+      - name: Attach packages to the existing version tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "ContextKit Worktree $GITHUB_REF_NAME" \
+            --notes "Local worktree handoffs. Includes the tested Python wheel, source archive and SHA-256 checksums. See the README for installation and the offline demo." \
+            dist/*.whl dist/*.tar.gz dist/SHA256SUMS
